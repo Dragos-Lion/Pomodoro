@@ -401,6 +401,7 @@ li.empty{display:block;color:var(--mute)}
     <label class="chk"><input type="checkbox" id="ab"> Lancer les pauses automatiquement</label>
     <label class="chk"><input type="checkbox" id="aw"> Relancer le travail automatiquement après la pause</label>
     <label class="chk"><input type="checkbox" id="snd"> Son à la fin de chaque phase</label>
+    <label class="chk" id="notifRow" hidden><input type="checkbox" id="notif"> Notification pendant le minuteur (phase et heure de fin)</label>
     <label class="chk" id="wakeRow" hidden><input type="checkbox" id="wake"> Garder l'écran allumé pendant le minuteur</label>
   </section>
   </div>
@@ -443,6 +444,9 @@ li.empty{display:block;color:var(--mute)}
 {
 const $ = id => document.getElementById(id);
 const MOBILE = window.matchMedia && matchMedia('(pointer: coarse)').matches && !matchMedia('(pointer: fine)').matches;
+/* Phone app only: a quiet notification with the phase and its end time (no buttons). */
+const CAN_NOTIF = MOBILE && 'Notification' in window && 'serviceWorker' in navigator && location.protocol === 'https:' && window.top === window && !window.claude;
+let notifAlert = false, notifKey = '';
 const KEY = 'pomo-revision-v1';
 const PRE = { p25: { work: 25, short: 5, long: 15, every: 3 }, p50: { work: 50, short: 10, long: 20, every: 3 } };
 const TGT = { p25: 6, p50: 3 };
@@ -541,7 +545,7 @@ function setPhase(p, auto) {
   if (auto) start(); else { save(); render(); }
 }
 function endPhase(silent, elapsed) {
-  if (!silent) beep();
+  if (!silent) { beep(); notifAlert = true; }
   if (S.phase === 'work') {
     const el = elapsed == null ? dur('work') : elapsed;
     const t0 = new Date(Date.now() - el * 1000);
@@ -627,6 +631,8 @@ if ('documentPictureInPicture' in window && window.top === window && !MOBILE) {
 function setVal(id, v) { const el = $(id); if (document.activeElement !== el) { if (el.type === 'checkbox') el.checked = !!v; else el.value = v; } }
 
 function render() {
+  const nk = S.phase + '|' + S.running + '|' + (S.running ? S.endAt : S.remaining) + '|' + S.pomoGoal;
+  if (nk !== notifKey) { notifKey = nk; if (typeof notify === 'function') notify(notifAlert); notifAlert = false; }
   const mk = S.phase + '|' + S.running;
   if (mk !== lastKey) { lastKey = mk; if (typeof syncMusic === 'function' && Q) syncMusic(); }
   const c = S.cfg, E = c.every, pos = S.workCount % E, brk = S.phase !== 'work';
@@ -698,6 +704,7 @@ if (window.top !== window || (window.claude && typeof window.claude.use === 'fun
 }
 $('go').onclick = () => {
   unlock();
+  if (CAN_NOTIF && S.cfg.notif !== false && Notification.permission === 'default') Notification.requestPermission().then(() => { notifKey = ''; render(); }).catch(() => {});
   if (S.running) { pause(); return; }
   newDayCheck();
   if (needGoal()) { render(); showErr(true); return; }
@@ -1277,6 +1284,34 @@ async function syncWake() {
 }
 document.addEventListener('visibilitychange', syncWake);
 setInterval(syncWake, 2000);
+async function notify(alert) {
+  if (!CAN_NOTIF || S.cfg.notif === false || Notification.permission !== 'granted') return;
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const active = S.running || S.remaining < dur(S.phase) || alert;
+    if (!active) { (await reg.getNotifications({ tag: 'pomodoro' })).forEach(n => n.close()); return; }
+    const g = S.pomoGoal.trim();
+    let title;
+    if (alert && !S.running) title = S.phase === 'work' ? 'Pause terminée · lance ton pomodoro' : 'Pomodoro terminé · ' + PHL[S.phase].toLowerCase();
+    else if (alert) title = (S.phase === 'work' ? 'Pause terminée · ' : 'Pomodoro terminé · ') + PHL[S.phase].toLowerCase() + ' jusqu\'à ' + hm(new Date(S.endAt));
+    else if (S.running) title = PHL[S.phase] + ' · fin à ' + hm(new Date(S.endAt));
+    else title = PHL[S.phase] + ' en pause · ' + mmss(S.remaining) + ' restantes';
+    const body = S.phase === 'work' ? (g ? 'Objectif : ' + g : 'Écris ton objectif dans l\'appli') : (g ? 'Prochain objectif : ' + g : 'Lève-toi, bois un verre d\'eau.');
+    await reg.showNotification(title, { body, tag: 'pomodoro', icon: 'icon-192.png', badge: 'badge.png', silent: !alert, renotify: !!alert, vibrate: alert ? [200, 100, 200] : undefined });
+  } catch (e) {}
+}
+if (CAN_NOTIF) {
+  $('notifRow').hidden = false;
+  if (S.cfg.notif == null) { S.cfg.notif = true; save(); }
+  setVal('notif', S.cfg.notif);
+  $('notif').addEventListener('change', () => {
+    S.cfg.notif = $('notif').checked; save();
+    if (S.cfg.notif && Notification.permission === 'default') Notification.requestPermission().then(() => notify(false)).catch(() => {});
+    else if (S.cfg.notif) notify(false);
+    else navigator.serviceWorker.ready.then(r => r.getNotifications({ tag: 'pomodoro' })).then(ns => ns.forEach(n => n.close())).catch(() => {});
+  });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') notify(false); });
+}
 /* Installed phone app: work offline once loaded. Only on a real https site, never inside Claude. */
 if ('serviceWorker' in navigator && location.protocol === 'https:' && window.top === window && !window.claude) {
   navigator.serviceWorker.register('sw.js').catch(() => {});
